@@ -133,31 +133,46 @@ pub fn get_user_name(uid: u32) -> Option<String> {
     if let Some(result) = cache.get(&uid) {
         Some(result.clone())
     } else {
-        // Use getpwuid_r (reentrant) instead of getpwuid for thread safety
-        let mut buf = vec![0u8; 1024];
-        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut result_ptr: *mut libc::passwd = std::ptr::null_mut();
+        // Use getpwuid_r (reentrant) instead of getpwuid for thread safety.
+        // Start with sysconf hint or 1024, and retry on ERANGE (needed for
+        // LDAP/SSSD-backed NSS where entries can be large).
+        let init_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+        let mut bufsize = if init_size > 0 { init_size as usize } else { 1024 };
 
-        let ret = unsafe {
-            libc::getpwuid_r(
-                uid,
-                &mut pwd,
-                buf.as_mut_ptr() as *mut libc::c_char,
-                buf.len(),
-                &mut result_ptr,
-            )
-        };
+        loop {
+            let mut buf = vec![0u8; bufsize];
+            let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut result_ptr: *mut libc::passwd = std::ptr::null_mut();
 
-        if ret != 0 || result_ptr.is_null() {
-            return None;
+            let ret = unsafe {
+                libc::getpwuid_r(
+                    uid,
+                    &mut pwd,
+                    buf.as_mut_ptr() as *mut libc::c_char,
+                    buf.len(),
+                    &mut result_ptr,
+                )
+            };
+
+            if ret == libc::ERANGE {
+                bufsize = bufsize.saturating_mul(2).min(1 << 20);
+                if bufsize >= 1 << 20 {
+                    return None;
+                }
+                continue;
+            }
+
+            if ret != 0 || result_ptr.is_null() {
+                return None;
+            }
+
+            let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+            return name.to_str().ok().map(|s| {
+                let result = s.to_string();
+                cache.insert(uid, result.clone());
+                result
+            });
         }
-
-        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
-        name.to_str().ok().map(|s| {
-            let result = s.to_string();
-            cache.insert(uid, result.clone());
-            result
-        })
     }
 }
 
@@ -171,31 +186,46 @@ pub fn get_group_name(gid: u32) -> Option<String> {
     if let Some(result) = cache.get(&gid) {
         Some(result.clone())
     } else {
-        // Use getgrgid_r (reentrant) instead of getgrgid for thread safety
-        let mut buf = vec![0u8; 1024];
-        let mut grp: libc::group = unsafe { std::mem::zeroed() };
-        let mut result_ptr: *mut libc::group = std::ptr::null_mut();
+        // Use getgrgid_r (reentrant) instead of getgrgid for thread safety.
+        // Retry on ERANGE for LDAP/SSSD-backed NSS (large group entries with
+        // many members can exceed the initial buffer).
+        let init_size = unsafe { libc::sysconf(libc::_SC_GETGR_R_SIZE_MAX) };
+        let mut bufsize = if init_size > 0 { init_size as usize } else { 1024 };
 
-        let ret = unsafe {
-            libc::getgrgid_r(
-                gid,
-                &mut grp,
-                buf.as_mut_ptr() as *mut libc::c_char,
-                buf.len(),
-                &mut result_ptr,
-            )
-        };
+        loop {
+            let mut buf = vec![0u8; bufsize];
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut result_ptr: *mut libc::group = std::ptr::null_mut();
 
-        if ret != 0 || result_ptr.is_null() {
-            return None;
+            let ret = unsafe {
+                libc::getgrgid_r(
+                    gid,
+                    &mut grp,
+                    buf.as_mut_ptr() as *mut libc::c_char,
+                    buf.len(),
+                    &mut result_ptr,
+                )
+            };
+
+            if ret == libc::ERANGE {
+                bufsize = bufsize.saturating_mul(2).min(1 << 20);
+                if bufsize >= 1 << 20 {
+                    return None;
+                }
+                continue;
+            }
+
+            if ret != 0 || result_ptr.is_null() {
+                return None;
+            }
+
+            let name = unsafe { std::ffi::CStr::from_ptr(grp.gr_name) };
+            return name.to_str().ok().map(|s| {
+                let result = s.to_string();
+                cache.insert(gid, result.clone());
+                result
+            });
         }
-
-        let name = unsafe { std::ffi::CStr::from_ptr(grp.gr_name) };
-        name.to_str().ok().map(|s| {
-            let result = s.to_string();
-            cache.insert(gid, result.clone());
-            result
-        })
     }
 }
 

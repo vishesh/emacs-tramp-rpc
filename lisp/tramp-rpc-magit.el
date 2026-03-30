@@ -667,8 +667,7 @@ magit-status on remote repositories."
   (advice-add 'magit-status-setup-buffer :around
               #'tramp-rpc-magit--advice-setup-buffer)
   (advice-add 'magit-status-refresh-buffer :around
-              #'tramp-rpc-magit--advice-refresh-buffer)
-  (message "tramp-rpc magit optimizations enabled"))
+              #'tramp-rpc-magit--advice-refresh-buffer))
 
 ;;;###autoload
 (defun tramp-rpc-magit-disable ()
@@ -678,8 +677,7 @@ magit-status on remote repositories."
                  #'tramp-rpc-magit--advice-setup-buffer)
   (advice-remove 'magit-status-refresh-buffer
                  #'tramp-rpc-magit--advice-refresh-buffer)
-  (tramp-rpc-magit--clear-cache)
-  (message "tramp-rpc magit optimizations disabled"))
+  (tramp-rpc-magit--clear-cache))
 
 ;;;###autoload
 (defun tramp-rpc-magit-enable-debug ()
