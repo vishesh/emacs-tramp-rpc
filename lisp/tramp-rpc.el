@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Arthur Heymans <arthur@aheymans.xyz>
 
 ;; Author: Arthur Heymans <arthur@aheymans.xyz>
-;; Version: 0.6.0
+;; Version: 0.7.0
 ;; Keywords: comm, processes, files
 ;; Package-Requires: ((emacs "30.1") (msgpack "0"))
 
@@ -139,6 +139,7 @@
 (declare-function tramp-rpc-clear-file-exists-cache "tramp-rpc-magit")
 (declare-function tramp-rpc-clear-file-truename-cache "tramp-rpc-magit")
 (declare-function tramp-rpc--cleanup-watches-for-connection "tramp-rpc-magit")
+(declare-function tramp-rpc--clear-file-caches-for-connection "tramp-rpc-magit")
 (declare-function tramp-rpc-magit--process-cache-lookup "tramp-rpc-magit")
 (declare-function tramp-rpc-magit--file-exists-p "tramp-rpc-magit")
 (declare-function tramp-rpc-magit--clear-cache "tramp-rpc-magit")
@@ -230,6 +231,34 @@ Set to t to enable debugging for hang diagnosis."
   :type 'boolean
   :group 'tramp-rpc)
 
+(defcustom tramp-rpc-compress-file-read (fboundp 'zlib-decompress-region)
+  "When non-nil, use compression for file reads to enable faster transfers."
+  :type 'boolean
+  :group 'tramp-rpc)
+
+(defconst tramp-rpc-own-remote-path 'tramp-rpc-own-remote-path
+  "Placeholder in `tramp-rpc-remote-path'.
+Replaced by the PATH from the user's login shell on the remote host.
+The login shell is looked up from system.info (via getpwuid) or
+`getent passwd', and invoked as a login shell to capture PATH.
+This works correctly for bash, zsh, fish, and other shells.")
+
+(defcustom tramp-rpc-remote-path
+  `(tramp-rpc-own-remote-path
+    "/usr/local/bin" "/usr/bin" "/bin" "/usr/local/sbin" "/usr/sbin" "/sbin")
+  "List of directories to search for executables on remote hosts.
+Each element is either a directory string or the symbol
+`tramp-rpc-own-remote-path'.  The symbol is replaced at runtime by
+the directories from the user's login shell PATH on the remote host.
+
+The default value uses the login shell PATH and appends common
+system directories as fallbacks.  Customize this to prepend
+directories like \"~/.local/bin\" or to remove the login shell
+lookup entirely."
+  :type '(repeat (choice (string :tag "Directory")
+                         (const :tag "Login shell PATH" tramp-rpc-own-remote-path)))
+  :group 'tramp-rpc)
+
 (defun tramp-rpc--debug (format-string &rest args)
   "Log a debug message to *tramp-rpc-debug* buffer if debugging is enabled.
 FORMAT-STRING and ARGS are passed to `format'."
@@ -239,6 +268,44 @@ FORMAT-STRING and ARGS are passed to `format'."
       (insert (format-time-string "[%Y-%m-%d %H:%M:%S.%3N] ")
               (apply #'format format-string args)
               "\n"))))
+
+(defun tramp-rpc--extract-file-read-content (rpc-result)
+  "Extract and optionally decompress content from FILE.READ RPC-RESULT.
+Signals `remote-file-error' on compressed payload decode failures."
+  (let ((content (if (stringp rpc-result)
+                     rpc-result
+                   (alist-get 'content rpc-result))))
+    (if (and (not (stringp rpc-result))
+             (alist-get 'compressed rpc-result))
+        (let ((compression (or (alist-get 'compression rpc-result) "zlib")))
+          (cond
+           ((and (string= compression "zlib")
+                 (fboundp 'zlib-decompress-region))
+            (condition-case err
+                (with-temp-buffer
+                  (set-buffer-multibyte nil)
+                  (insert content)
+                  (zlib-decompress-region (point-min) (point-max))
+                  (buffer-string))
+              (error
+               (signal 'remote-file-error
+                       (list "RPC"
+                             (format "zlib decompression failed: %s" err))))))
+           (t
+            (signal 'remote-file-error
+                    (list "RPC"
+                          (format "Unsupported file.read compression: %s" compression))))))
+      content)))
+
+(defun tramp-rpc--file-read-params (localname &optional force-uncompressed)
+  "Build params for `file.read' on LOCALNAME.
+When `tramp-rpc-compress-file-read' is non-nil, request compression unless
+FORCE-UNCOMPRESSED is non-nil."
+  (let ((params (tramp-rpc--encode-path localname)))
+    (when (and tramp-rpc-compress-file-read
+               (not force-uncompressed))
+      (push '(compress . t) params))
+    params))
 
 ;; ============================================================================
 ;; Connection management
@@ -372,9 +439,37 @@ See `tramp-rpc-direnv-essential-vars' for the list of variables."
      (tramp-rpc--debug "direnv fetch failed: %S" err)
      nil)))
 
+(defun tramp-rpc--clear-direnv-cache (&optional vec)
+  "Clear the direnv caches.
+If VEC is provided, only clear entries for that connection.
+Otherwise clear all entries."
+  (if vec
+      (let ((conn-key (tramp-rpc--connection-key vec)))
+        ;; Clear environment cache entries for this connection
+        (let ((keys-to-remove nil))
+          (maphash (lambda (key _value)
+                     (when (equal (car key) conn-key)
+                       (push key keys-to-remove)))
+                   tramp-rpc--direnv-cache)
+          (dolist (key keys-to-remove)
+            (remhash key tramp-rpc--direnv-cache)))
+        ;; Clear availability cache for this connection
+        (remhash conn-key tramp-rpc--direnv-available-cache))
+    (clrhash tramp-rpc--direnv-cache)
+    (clrhash tramp-rpc--direnv-available-cache)))
+
 (defvar tramp-rpc--executable-cache (make-hash-table :test 'equal)
   "Cache of executable paths keyed by (connection-key . program).
 Value is the full path or :not-found.")
+
+;; Forward-declare caches used by tramp-rpc--remove-connection (defined
+;; later in the exec-path section).  The byte-compiler needs to see
+;; these defvars before their first reference.
+(defvar tramp-rpc--exec-path-cache (make-hash-table :test 'equal)
+  "Cache of remote exec-path keyed by connection-key.")
+
+(defvar tramp-rpc--login-shell-cache (make-hash-table :test 'equal)
+  "Cache of remote login shell keyed by connection-key.")
 
 (defun tramp-rpc--clear-executable-cache (&optional vec)
   "Clear the executable cache.
@@ -392,6 +487,15 @@ Otherwise clear all entries."
         (dolist (key keys-to-remove)
           (remhash key tramp-rpc--executable-cache)))
     (clrhash tramp-rpc--executable-cache)))
+
+(defun tramp-rpc--ensure-inside-emacs-env (env)
+  "Ensure INSIDE_EMACS is set in environment alist ENV.
+ENV is an alist of (KEY . VALUE) string pairs, or nil.
+If INSIDE_EMACS is not already present, it is added with the value
+from `tramp-inside-emacs'.  Returns the (possibly augmented) alist."
+  (if (assoc "INSIDE_EMACS" env)
+      env
+    (cons (cons "INSIDE_EMACS" (tramp-inside-emacs)) env)))
 
 (defun tramp-rpc--resolve-executable (vec program)
   "Resolve PROGRAM to its full path on VEC.
@@ -412,15 +516,17 @@ Results are cached per connection."
 (defun tramp-rpc--find-executable (vec program)
   "Find PROGRAM in the remote PATH on VEC.
 Returns the absolute path or nil.
-Uses `command -v` for efficient lookup via login shell.
+Uses `command -v` via the user's login shell for lookup, so that
+executables in shell-specific PATH entries are found.
 Uses a unique marker to separate MOTD/banner text from actual output,
 following the pattern used by standard TRAMP."
   (condition-case err
       (let* (;; Use a unique marker (MD5 hash) to delimit output from MOTD text
              ;; This is the same approach used by tramp-sh.el
              (marker (md5 (format "tramp-rpc-%s-%s" program (float-time))))
+             (shell (tramp-rpc--get-remote-login-shell vec))
              (result (tramp-rpc--call vec "process.run"
-                                       `((cmd . "/bin/sh")
+                                       `((cmd . ,shell)
                                          (args . ["-l" "-c"
                                                   ,(format "echo %s; command -v %s"
                                                            marker (shell-quote-argument program))])
@@ -460,13 +566,20 @@ same host produce distinct connections."
 
 (defun tramp-rpc--remove-connection (vec)
   "Remove the RPC connection for VEC.
-Also clears the executable cache for this connection."
-  (remhash (tramp-rpc--connection-key vec) tramp-rpc--connections)
+Also clears the executable, exec-path, and login shell caches."
+  (let ((key (tramp-rpc--connection-key vec)))
+    (remhash key tramp-rpc--connections)
+    (remhash key tramp-rpc--exec-path-cache)
+    (remhash key tramp-rpc--login-shell-cache))
   (tramp-rpc--clear-executable-cache vec))
 
 (defun tramp-rpc--ensure-connection (vec)
   "Ensure we have an active RPC connection to VEC.
-Returns the connection plist."
+Returns the connection plist.
+When `non-essential' is non-nil and no live connection exists,
+throws `non-essential' instead of opening a new connection.
+This prevents background operations (timers, fontification,
+completion) from blocking on unreachable hosts."
   (let ((conn (tramp-rpc--get-connection vec)))
     (if (and conn
              (process-live-p (plist-get conn :process))
@@ -475,6 +588,12 @@ Returns the connection plist."
       ;; Stale connection - remove it before reconnecting
       (when conn
         (tramp-rpc--remove-connection vec))
+      ;; During non-essential operations, don't open new connections.
+      ;; This mirrors the (unless (tramp-connectable-p vec)
+      ;; (throw 'non-essential 'non-essential)) pattern used by every
+      ;; standard TRAMP backend in their maybe-open-connection functions.
+      (unless (tramp-connectable-p vec)
+        (throw 'non-essential 'non-essential))
       ;; Need to establish connection
       (tramp-rpc--connect vec))))
 
@@ -677,7 +796,8 @@ Returns the connection plist.  Signals `remote-file-error' on failure."
     ;; Clear buffer - use unibyte for binary MessagePack framing
     (with-current-buffer buffer
       (erase-buffer)
-      (set-buffer-multibyte nil))
+      (set-buffer-multibyte nil)
+      (set-marker (mark-marker) (point-min)))
 
     ;; Start the process with pipe connection (not PTY)
     ;; PTY has line buffering and ~4KB line length limits that break large JSON-RPC requests
@@ -703,8 +823,25 @@ Returns the connection plist.  Signals `remote-file-error' on failure."
         (tramp-rpc--remove-connection vec)
         (signal 'remote-file-error (list "Failed to connect to RPC server on" host))))
 
+    ;; Set connection-local variables in the connection buffer.
+    ;; Every TRAMP backend must call this after establishing the connection
+    ;; so that connection-local variable profiles (registered via
+    ;; `connection-local-set-profiles') are applied.  This enables variables
+    ;; like `tramp-direct-async-process', `shell-file-name', `path-separator'
+    ;; etc. to take effect in the connection buffer.
+    (tramp-set-connection-local-variables vec)
+
     ;; Mark as connected for TRAMP's connectivity checks (used by projectile, etc.)
     (tramp-set-connection-property process "connected" t)
+
+    ;; Mark as connected on the vec so `tramp-list-connections' finds
+    ;; this connection and `tramp-cleanup-connection' can offer it
+    ;; interactively.  The value is the connection buffer, matching the
+    ;; convention in `tramp-get-buffer'.
+    ;; Emacs 30.x uses "process-buffer"; newer TRAMP (31+) uses " connected".
+    ;; Set both for compatibility.
+    (tramp-set-connection-property vec "process-buffer" buffer)
+    (tramp-set-connection-property vec " connected" buffer)
 
     (tramp-rpc--get-connection vec)))
 
@@ -787,6 +924,38 @@ accidentally routing file operations through tramp-sh."
   (tramp-flush-directory-properties vec "/")
   (tramp-flush-connection-properties vec))
 
+(defun tramp-rpc--cleanup-controlmaster (vec)
+  "Clean up the ControlMaster process and socket for VEC.
+Sends an SSH -O exit command to gracefully close the ControlMaster
+socket, then kills the auth process and buffer."
+  (when tramp-rpc-use-controlmaster
+    (let* ((host (tramp-file-name-host vec))
+           (user (tramp-file-name-user vec))
+           (port (tramp-file-name-port vec))
+           (proxyjump (tramp-rpc--hops-to-proxyjump vec))
+           (socket-path (tramp-rpc--controlmaster-socket-path vec))
+           (auth-process-name (format "*tramp-rpc-auth %s*" host))
+           (auth-buffer-name (format " *tramp-rpc-auth %s*" host))
+           (auth-process (get-process auth-process-name))
+           (auth-buffer (get-buffer auth-buffer-name)))
+      ;; Close the ControlMaster socket gracefully via ssh -O exit.
+      ;; This is a local control message (no network round-trip), so fast.
+      (when (file-exists-p socket-path)
+        (ignore-errors
+          (apply #'call-process "ssh" nil nil nil
+                 (append
+                  (when user (list "-l" user))
+                  (when port (list "-p" (number-to-string port)))
+                  (when proxyjump (list "-J" proxyjump))
+                  (list "-o" (format "ControlPath=%s" socket-path)
+                        "-O" "exit" host)))))
+      ;; Kill the auth process.
+      (when (and auth-process (process-live-p auth-process))
+        (delete-process auth-process))
+      ;; Kill the auth buffer.
+      (when (buffer-live-p auth-buffer)
+        (kill-buffer auth-buffer)))))
+
 ;; ============================================================================
 ;; RPC communication
 ;; ============================================================================
@@ -795,44 +964,38 @@ accidentally routing file operations through tramp-sh."
   "Filter for RPC connection PROCESS receiving OUTPUT.
 Handles async responses by dispatching to registered callbacks.
 Uses length-prefixed binary framing: <4-byte BE length><msgpack payload>."
-  (let ((buffer (process-buffer process)))
+  (let ((buffer (process-buffer process))
+	response)
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         ;; Append output to buffer
         (goto-char (point-max))
         (insert output)
         (tramp-rpc--debug "FILTER received %d bytes, buffer-size=%d"
-                         (length output) (buffer-size))
+                          (length output) (buffer-size))
         ;; Process complete messages
         (goto-char (point-min))
-        (let ((result t))
-          (while result
-            (setq result (tramp-rpc-protocol-try-read-message
-                          (buffer-substring (point-min) (point-max))))
-            (when result
-              (let ((response (car result))
-                    (remaining (cdr result)))
-                ;; Replace buffer contents with remaining data
-                (erase-buffer)
-                (insert remaining)
-                (goto-char (point-min))
-                ;; Check for server-initiated notification (no id, has method)
-                (if (plist-get response :notification)
-                    (tramp-rpc--handle-notification
-                     process
-                     (plist-get response :method)
-                     (plist-get response :params))
-                  ;; Handle normal response
-                  (let* ((id (plist-get response :id))
-                         (callback (gethash id tramp-rpc--async-callbacks)))
-                    (if callback
-                        (progn
-                          (tramp-rpc--debug "FILTER dispatching async id=%s" id)
-                          (remhash id tramp-rpc--async-callbacks)
-                          (funcall callback response))
-                      ;; Not an async response - store for sync code
-                      (tramp-rpc--debug "FILTER storing sync response id=%s" id)
-                      (puthash id response (tramp-rpc--get-pending-responses buffer)))))))))))))
+        (while (setq response (tramp-rpc-protocol-try-read-message buffer))
+          ;; Replace buffer contents with remaining data
+          (delete-region (point-min) (mark-marker))
+          (goto-char (point-min))
+          ;; Check for server-initiated notification (no id, has method)
+          (if (plist-get response :notification)
+              (tramp-rpc--handle-notification
+               process
+               (plist-get response :method)
+               (plist-get response :params))
+            ;; Handle normal response
+            (let* ((id (plist-get response :id))
+                   (callback (gethash id tramp-rpc--async-callbacks)))
+              (if callback
+                  (progn
+                    (tramp-rpc--debug "FILTER dispatching async id=%s" id)
+                    (remhash id tramp-rpc--async-callbacks)
+                    (funcall callback response))
+                ;; Not an async response - store for sync code
+                (tramp-rpc--debug "FILTER storing sync response id=%s" id)
+                (puthash id response (tramp-rpc--get-pending-responses buffer))))))))))
 
 (defun tramp-rpc--call-async (vec method params callback)
   "Call METHOD with PARAMS asynchronously on the RPC server for VEC.
@@ -1199,7 +1362,7 @@ the server, since the remote side does not understand it."
 (defun tramp-rpc--encode-path (path)
   "Encode PATH for transmission to the server.
 With MessagePack, paths are sent directly as strings/binary.
-Strips any Emacs file-name quoting (/:) before encoding.
+Strips any Emacs file-name quoting (\"/:\") before encoding.
 Returns an alist with path."
   `((path . ,(tramp-rpc--path-to-bytes path))))
 
@@ -1376,19 +1539,22 @@ TYPE is the file type string."
 (defun tramp-rpc-handle-set-file-modes (filename mode &optional _flag)
   "Like `set-file-modes' for TRAMP-RPC files."
   (with-parsed-tramp-file-name filename nil
-    (tramp-rpc--call v "file.set_modes"
-                     (append (tramp-rpc--encode-path localname)
-                             `((mode . ,mode))))
-    (tramp-flush-file-properties v localname)))
+    (tramp-barf-if-file-missing v filename
+      (tramp-rpc--call v "file.set_modes"
+                       (append (tramp-rpc--encode-path localname)
+                               `((mode . ,mode))))
+      (tramp-flush-file-properties v localname))))
 
 (defun tramp-rpc-handle-set-file-times (filename &optional timestamp _flag)
   "Like `set-file-times' for TRAMP-RPC files."
   (with-parsed-tramp-file-name filename nil
-    (let ((mtime (floor (float-time (or timestamp (current-time))))))
-      (tramp-rpc--call v "file.set_times"
-                       (append (tramp-rpc--encode-path localname)
-                               `((mtime . ,mtime)))))
-    (tramp-flush-file-properties v localname)))
+    (tramp-barf-if-file-missing v filename
+      (prog1
+	  (let ((mtime (floor (float-time (or timestamp (current-time))))))
+	    (tramp-rpc--call v "file.set_times"
+			     (append (tramp-rpc--encode-path localname)
+				     `((mtime . ,mtime)))))
+	(tramp-flush-file-properties v localname)))))
 
 
 ;; ============================================================================
@@ -1592,9 +1758,12 @@ TYPE is the file type string."
         (unwind-protect
             (progn
               (rename-file tmpfile newname ok-if-already-exists)
-              (when (or keep-time preserve-permissions)
+              (when keep-time
                 (set-file-times newname (file-attribute-modification-time
-                                         (file-attributes filename)))))
+                                         (file-attributes filename))))
+              (when preserve-permissions
+                (set-file-extended-attributes newname (file-extended-attributes
+						       filename))))
           (when (file-exists-p tmpfile)
             (delete-file tmpfile)))))
      ;; Local source, remote dest - read locally, write via RPC
@@ -1604,9 +1773,12 @@ TYPE is the file type string."
         (set-buffer-multibyte nil)
         (insert-file-contents-literally filename)
         (write-region (point-min) (point-max) newname nil 'nomessage))
-      (when (or keep-time preserve-permissions)
+      (when keep-time
         (set-file-times newname (file-attribute-modification-time
-                                 (file-attributes filename)))))
+                                 (file-attributes filename))))
+      (when preserve-permissions
+        (set-file-extended-attributes newname (file-extended-attributes
+					       filename))))
      ;; Both remote, different hosts - copy via local Emacs buffer.
      ;; This is the universal fallback matching upstream tramp's
      ;; `tramp-do-copy-or-rename-file-via-buffer': read source via its
@@ -1622,9 +1794,12 @@ TYPE is the file type string."
           (set-buffer-multibyte nil)
           (insert-file-contents-literally filename)
           (write-region (point-min) (point-max) newname nil 'nomessage)))
-      (when (or keep-time preserve-permissions)
+      (when keep-time
         (set-file-times newname (file-attribute-modification-time
-                                 (file-attributes filename)))))
+                                 (file-attributes filename))))
+      (when preserve-permissions
+        (set-file-extended-attributes newname (file-extended-attributes
+					      filename))))
      ;; Neither remote - should not reach this handler, but be safe.
      (t
       (tramp-run-real-handler
@@ -1749,14 +1924,15 @@ Creates a hard link from NEWNAME to FILENAME."
 Set the ownership of FILENAME to UID and GID.
 Either UID or GID can be nil or -1 to leave that unchanged."
   (with-parsed-tramp-file-name filename nil
-    (let ((uid (or (and (natnump uid) uid)
-                   (tramp-rpc-handle-get-remote-uid v 'integer)))
-          (gid (or (and (natnump gid) gid)
-                   (tramp-rpc-handle-get-remote-gid v 'integer))))
-      (tramp-rpc--call v "file.chown"
-                       (append (tramp-rpc--encode-path localname)
-                               `((uid . ,uid)
-                                 (gid . ,gid)))))))
+    (tramp-barf-if-file-missing v filename
+      (let ((uid (or (and (natnump uid) uid)
+                     (tramp-rpc-handle-get-remote-uid v 'integer)))
+            (gid (or (and (natnump gid) gid)
+                     (tramp-rpc-handle-get-remote-gid v 'integer))))
+	(tramp-rpc--call v "file.chown"
+			 (append (tramp-rpc--encode-path localname)
+				 `((uid . ,uid)
+                                   (gid . ,gid))))))))
 
 (defun tramp-rpc-handle-file-system-info (filename)
   "Like `file-system-info' for TRAMP-RPC files.
@@ -1802,7 +1978,7 @@ Caches the result for efficiency."
 (defun tramp-rpc-handle-file-acl (filename)
   "Like `file-acl' for TRAMP-RPC files.
 Returns the ACL string for FILENAME, or nil if ACLs are not supported."
-  (with-parsed-tramp-file-name (expand-file-name filename) nil
+  (with-parsed-tramp-file-name (expand-file-name (file-name-unquote filename)) nil
     (when (tramp-rpc--acl-enabled-p v)
       (let ((result (tramp-rpc--call v "process.run"
                                      `((cmd . "getfacl")
@@ -1814,13 +1990,15 @@ Returns the ACL string for FILENAME, or nil if ACLs are not supported."
                          (alist-get 'stdout_encoding result))))
             ;; Return nil if output is empty or only whitespace
             (when (string-match-p "[^ \t\n]" output)
-              (string-trim output))))))))
+	      ;; By convention, the result string has a trailing
+	      ;; newline.  Don't let tests fail.
+	      (concat (string-trim output) "\n"))))))))
 
 (defun tramp-rpc-handle-set-file-acl (filename acl-string)
   "Like `set-file-acl' for TRAMP-RPC files.
 Set the ACL of FILENAME to ACL-STRING.
 Returns t on success, nil on failure."
-  (with-parsed-tramp-file-name (expand-file-name filename) nil
+  (with-parsed-tramp-file-name (expand-file-name (file-name-unquote filename)) nil
     (when (and (stringp acl-string)
                (tramp-rpc--acl-enabled-p v))
       ;; Use setfacl with --set-file=- to read ACL from stdin
@@ -1850,7 +2028,7 @@ Returns t on success, nil on failure."
 (defun tramp-rpc-handle-file-selinux-context (filename)
   "Like `file-selinux-context' for TRAMP-RPC files.
 Returns a list of (USER ROLE TYPE RANGE), or (nil nil nil nil) if not available."
-  (with-parsed-tramp-file-name (expand-file-name filename) nil
+  (with-parsed-tramp-file-name (expand-file-name (file-name-unquote filename)) nil
     (let ((context '(nil nil nil nil)))
       (when (tramp-rpc--selinux-enabled-p v)
         (let ((result (tramp-rpc--call v "process.run"
@@ -1877,7 +2055,7 @@ Returns a list of (USER ROLE TYPE RANGE), or (nil nil nil nil) if not available.
 Set the SELinux context of FILENAME to CONTEXT.
 CONTEXT is a list of (USER ROLE TYPE RANGE).
 Returns t on success, nil on failure."
-  (with-parsed-tramp-file-name (expand-file-name filename) nil
+  (with-parsed-tramp-file-name (expand-file-name (file-name-unquote filename)) nil
     (when (and (consp context)
                (tramp-rpc--selinux-enabled-p v))
       (let* ((user (and (stringp (nth 0 context)) (nth 0 context)))
@@ -2032,19 +2210,19 @@ refresh), git commands are served from the prefetch cache when possible."
             exit-code)
         ;; Cache miss - make actual RPC call
         (let* ((resolved-program (tramp-rpc--resolve-executable v program))
-               (direnv-env (tramp-rpc--get-direnv-environment v localname))
+               (env (tramp-rpc--ensure-inside-emacs-env
+                     (tramp-rpc--get-direnv-environment v localname)))
                (stdin-content (when (and infile (not (eq infile t)))
-                                (with-temp-buffer
-                                  (set-buffer-multibyte nil)
-                                  (insert-file-contents-literally infile)
-                                  (buffer-string))))
+                                 (with-temp-buffer
+                                   (set-buffer-multibyte nil)
+                                   (insert-file-contents-literally infile)
+                                   (buffer-string))))
                (result (condition-case _err
                            (tramp-rpc--call v "process.run"
                                             `((cmd . ,resolved-program)
                                               (args . ,(vconcat args))
                                               (cwd . ,localname)
-                                              ,@(when direnv-env
-                                                  `((env . ,direnv-env)))
+                                              (env . ,env)
                                               ,@(when stdin-content
                                                   `((stdin . ,stdin-content)))))
                          ;; When the binary doesn't exist or can't be
@@ -2101,11 +2279,10 @@ process-file calls from VC backends are routed through our tramp handler."
 ;; Additional handlers to avoid shell dependency
 ;; ============================================================================
 
-(defvar tramp-rpc--exec-path-cache (make-hash-table :test 'equal)
-  "Cache of remote exec-path keyed by connection-key.")
-
 (defun tramp-rpc-handle-exec-path ()
   "Return remote exec-path using RPC.
+Resolves `tramp-rpc-remote-path' by expanding the placeholder
+`tramp-rpc-own-remote-path' with the user's actual login shell PATH.
 Appends the remote working directory as the last element (the equivalent
 of `exec-directory'), matching `tramp-sh-handle-exec-path' behavior.
 Caches the PATH portion per connection."
@@ -2113,7 +2290,7 @@ Caches the PATH portion per connection."
     (let* ((key (tramp-rpc--connection-key v))
            (cached (gethash key tramp-rpc--exec-path-cache))
            (remote-path (or cached
-                            (let ((path (tramp-rpc--fetch-remote-exec-path v)))
+                            (let ((path (tramp-rpc--compute-remote-path v)))
                               (puthash key path tramp-rpc--exec-path-cache)
                               path))))
       ;; Append localname of default-directory as last element,
@@ -2122,12 +2299,86 @@ Caches the PATH portion per connection."
               (list (tramp-file-local-name
                      (expand-file-name default-directory)))))))
 
-(defun tramp-rpc--fetch-remote-exec-path (vec)
-  "Fetch the remote PATH from VEC and split into directories."
+(defun tramp-rpc--compute-remote-path (vec)
+  "Compute the remote exec-path for VEC from `tramp-rpc-remote-path'.
+Replaces `tramp-rpc-own-remote-path' with the directories from the
+user's login shell PATH.  Removes duplicates."
+  (let ((own-path nil)
+        (result nil))
+    (dolist (entry tramp-rpc-remote-path)
+      (if (eq entry 'tramp-rpc-own-remote-path)
+          ;; Expand the placeholder: fetch login shell PATH (once)
+          (progn
+            (unless own-path
+              (setq own-path (or (tramp-rpc--fetch-remote-exec-path vec)
+                                 '())))
+            (dolist (dir own-path)
+              (unless (member dir result)
+                (push dir result))))
+        ;; Literal directory string
+        (unless (member entry result)
+          (push entry result))))
+    (nreverse result)))
+
+(defun tramp-rpc--get-remote-login-shell (vec)
+  "Return the login shell for the remote user on VEC.
+Tries the `shell' field from system.info (populated via getpwuid on
+the server).  Falls back to looking up the user via `getent passwd'
+and extracting field 7.  Returns \"/bin/sh\" if all lookups fail.
+Result is cached per connection."
+  (let* ((key (tramp-rpc--connection-key vec))
+         (cached (gethash key tramp-rpc--login-shell-cache)))
+    (or cached
+        (let ((shell
+               (condition-case nil
+                   (let* ((info (tramp-rpc--call vec "system.info" nil))
+                          (sh (alist-get 'shell info)))
+                     (if (and sh (stringp sh) (> (length sh) 0))
+                         sh
+                       (tramp-rpc--get-remote-login-shell-via-getent vec)))
+                 (error (tramp-rpc--get-remote-login-shell-via-getent vec)))))
+          (puthash key shell tramp-rpc--login-shell-cache)
+          shell))))
+
+(defun tramp-rpc--get-remote-login-shell-via-getent (vec)
+  "Look up the login shell for the remote user on VEC via getent.
+Returns \"/bin/sh\" if the lookup fails."
   (condition-case nil
-      (let* ((result (tramp-rpc--call vec "process.run"
-                                       `((cmd . "/bin/sh")
-                                         (args . ["-l" "-c" "echo $PATH"])
+      (let* ((user (or (tramp-file-name-user vec) ""))
+             ;; If no user in the vec, fall back to system.info user
+             (target-user (if (string-empty-p user)
+                              (tramp-rpc--decode-string
+                               (alist-get 'user
+                                          (tramp-rpc--call vec "system.info" nil)))
+                            user))
+             (result (tramp-rpc--call vec "process.run"
+                                       `((cmd . "getent")
+                                         (args . ["passwd" ,target-user])
+                                         (cwd . "/"))))
+             (exit-code (alist-get 'exit_code result))
+             (stdout (tramp-rpc--decode-output
+                      (alist-get 'stdout result)
+                      (alist-get 'stdout_encoding result))))
+        (if (and (eq exit-code 0) (> (length stdout) 0))
+            ;; getent passwd format: name:x:uid:gid:gecos:home:shell
+            (let* ((fields (split-string (string-trim stdout) ":"))
+                   (shell (and (>= (length fields) 7) (nth 6 fields))))
+              (if (and shell (> (length shell) 0))
+                  shell
+                "/bin/sh"))
+          "/bin/sh"))
+    (error "/bin/sh")))
+
+(defun tramp-rpc--fetch-remote-exec-path (vec)
+  "Fetch the remote PATH from VEC using the user's login shell.
+Invokes the login shell with `-l' to source shell configuration
+files, and uses `printenv PATH' for shell-agnostic output (works
+correctly with bash, zsh, fish, and other shells)."
+  (condition-case nil
+      (let* ((shell (tramp-rpc--get-remote-login-shell vec))
+             (result (tramp-rpc--call vec "process.run"
+                                       `((cmd . ,shell)
+                                         (args . ["-l" "-c" "printenv PATH"])
                                          (cwd . "/"))))
              (exit-code (alist-get 'exit_code result))
              (stdout (tramp-rpc--decode-output
@@ -2135,18 +2386,15 @@ Caches the PATH portion per connection."
                       (alist-get 'stdout_encoding result))))
         (if (and (eq exit-code 0) (> (length stdout) 0))
             (split-string (string-trim stdout) ":" t)
-          ;; Fallback to default paths
-          '("/usr/local/bin" "/usr/bin" "/bin" "/usr/local/sbin" "/usr/sbin" "/sbin")))
-    (error
-     ;; On error, return default paths
-     '("/usr/local/bin" "/usr/bin" "/bin" "/usr/local/sbin" "/usr/sbin" "/sbin"))))
+          nil))
+    (error nil)))
 
 (defun tramp-rpc-handle-file-local-copy (filename)
   "Create a local copy of remote FILENAME using RPC."
   (tramp-skeleton-file-local-copy filename
-    (let* ((result (tramp-rpc--call v "file.read" (tramp-rpc--encode-path localname)))
-           ;; With MessagePack, content is already raw bytes
-           (content (alist-get 'content result)))
+    (let* ((params (tramp-rpc--file-read-params localname))
+           (result (tramp-rpc--call v "file.read" params))
+           (content (tramp-rpc--extract-file-read-content result)))
       (with-temp-file tmpfile
         (set-buffer-multibyte nil)
         (insert content)))))
@@ -2226,6 +2474,34 @@ signalling an error.
 `tramp-verbose' is suppressed during the first attempt because
 `tramp-error' logs a level-1 message before signalling, which
 would otherwise flood the echo area with \"Cannot expand tilde\"."
+  ;; The generic `tramp-handle-expand-file-name' defaults non-absolute
+  ;; localnames to "/" (root), but the ssh handler
+  ;; (`tramp-sh-handle-expand-file-name') defaults to "~/" instead.
+  ;; Match that behavior: empty localnames get "~", and non-absolute
+  ;; localnames (e.g. ".config/") get "~/" prepended so they resolve
+  ;; relative to the home directory rather than the filesystem root.
+  ;; Guard with `tramp-connectable-p' so that the tilde substitution is
+  ;; skipped during completion when no connection exists, avoiding a
+  ;; blocking connection attempt when `non-essential' is t.  When not
+  ;; connectable the generic handler falls through to "/" (root) rather
+  ;; than the home directory — acceptable for the completion case.
+  ;; Use `tramp-dissect-file-name' and `tramp-make-tramp-file-name'
+  ;; instead of `file-remote-p' to avoid re-entering expand-file-name.
+  (when (tramp-tramp-file-p name)
+    (let ((v (tramp-dissect-file-name name)))
+      (when (tramp-connectable-p v)
+        (let ((localname (tramp-file-name-localname v)))
+          (cond
+           ;; Empty localname (e.g. "/rpc:host:") -> expand to home.
+           ((tramp-string-empty-or-nil-p localname)
+            (setq name (tramp-make-tramp-file-name v "~")))
+           ;; Non-absolute localname (e.g. ".config/") -> make relative
+           ;; to home, matching tramp-sh-handle-expand-file-name behavior.
+           ;; Without this, the generic handler prepends "/" (root).
+           ((not (tramp-run-real-handler
+                  #'file-name-absolute-p (list localname)))
+            (setq name (tramp-make-tramp-file-name
+                        v (concat "~/" localname)))))))))
   (condition-case nil
       (let ((tramp-verbose 0))
         (tramp-handle-expand-file-name name dir))
@@ -2402,10 +2678,21 @@ Also controls process exit detection latency."
 
 ;;;###autoload
 (defun tramp-rpc-file-name-handler (operation &rest args)
-  "Invoke TRAMP-RPC file name handler for OPERATION with ARGS."
-  (if-let* ((handler (assq operation tramp-rpc-file-name-handler-alist)))
-      (save-match-data (apply (cdr handler) args))
-    (tramp-run-real-handler operation args)))
+  "Invoke TRAMP-RPC file name handler for OPERATION with ARGS.
+Falls back to the local handler when `non-essential' is non-nil and
+a backend function throws `non-essential' (e.g. because no connection
+exists and opening one would block).  This mirrors the catch/throw
+pattern in `tramp-file-name-handler'."
+  ;; `file-remote-p' is called for everything, even for symbolic
+  ;; links which look remote.  We don't want to get an error.
+  (let ((non-essential (or non-essential (eq operation 'file-remote-p))))
+    (if-let* ((handler (assq operation tramp-rpc-file-name-handler-alist)))
+        (let ((result (catch 'non-essential
+                        (save-match-data (apply (cdr handler) args)))))
+          (if (eq result 'non-essential)
+              (tramp-run-real-handler operation args)
+            result))
+      (tramp-run-real-handler operation args))))
 
 ;; ============================================================================
 ;; Method predicate and handler registration
@@ -2431,15 +2718,137 @@ VEC-OR-FILENAME can be either a tramp-file-name struct or a filename string."
   (advice-remove 'process-send-string #'tramp-rpc--multi-hop-advice))
 
 ;; ============================================================================
+;; Recentf integration
+;; ============================================================================
+
+;; Declare recentf variables for the byte compiler.  These are defined
+;; with defcustom/defvar in recentf.el which may not be loaded at
+;; compile time.  Without this, the let-binding of recentf-exclude in
+;; tramp-rpc--recentf-cleanup-all is flagged as an unused lexical
+;; variable (the binding is read dynamically by recentf-cleanup).
+(defvar recentf-list)
+(defvar recentf-exclude)
+(declare-function recentf-cleanup "recentf")
+
+(defun tramp-rpc--recentf-cleanup (vec)
+  "Remove file names related to VEC from `recentf-list'.
+An unresponsive remote host could trigger `recentf' to try
+reconnecting repeatedly.  This mirrors `tramp-recentf-cleanup'
+from tramp-integration.el."
+  (when (bound-and-true-p recentf-list)
+    (let ((prefix (tramp-make-tramp-file-name vec "")))
+      (setq recentf-list
+            (cl-remove-if
+             (lambda (f) (string-prefix-p prefix f))
+             recentf-list)))))
+
+(defun tramp-rpc--recentf-cleanup-all ()
+  "Remove all remote file names from `recentf-list'.
+This mirrors `tramp-recentf-cleanup-all' from tramp-integration.el."
+  (when (bound-and-true-p recentf-list)
+    (let ((recentf-exclude '(file-remote-p)))
+      (recentf-cleanup))))
+
+;; ============================================================================
+;; Connection cleanup support
+;; ============================================================================
+
+(defun tramp-rpc-cleanup-connection (vec)
+  "Clean up TRAMP-RPC resources for connection VEC.
+This is called from `tramp-cleanup-connection-hook' after TRAMP's
+generic cleanup has already run (passwords cleared, timers cancelled,
+connection buffer killed, TRAMP caches flushed).
+
+Handles RPC-specific state: the connection hash table, async/PTY
+processes, file watches, ControlMaster process/socket, pending RPC
+responses, and RPC-specific caches (direnv, executable, file-exists,
+file-truename)."
+  (when (tramp-rpc-file-name-p vec)
+    ;; Save buffer reference before disconnect removes the connection
+    ;; entry.  The buffer is already killed by TRAMP's generic cleanup,
+    ;; but we need the object to remove its pending-responses hash entry.
+    (let ((conn-buffer (when-let* ((conn (tramp-rpc--get-connection vec)))
+                         (plist-get conn :buffer))))
+      ;; Delegate to disconnect for the common cleanup: async/PTY
+      ;; processes, watches, connection hash, executable cache.
+      ;; The redundant tramp-flush-* calls in disconnect are harmless.
+      (tramp-rpc--disconnect vec)
+      ;; Clean up pending responses keyed by the (now-dead) buffer.
+      (when conn-buffer
+        (remhash conn-buffer tramp-rpc--pending-responses)))
+    ;; Clear RPC-specific caches for this connection.
+    (tramp-rpc--clear-direnv-cache vec)
+    (tramp-rpc--clear-file-caches-for-connection vec)
+    ;; Clean up ControlMaster SSH process and socket.
+    (tramp-rpc--cleanup-controlmaster vec)
+    ;; Remove this host's entries from recentf-list.  An unresponsive
+    ;; remote host could trigger recentf to try reconnecting repeatedly.
+    ;; This mirrors `tramp-recentf-cleanup' from tramp-integration.el.
+    (tramp-rpc--recentf-cleanup vec)))
+
+(defun tramp-rpc-cleanup-all-connections ()
+  "Clean up all TRAMP-RPC connections.
+Called from `tramp-cleanup-all-connections-hook' after TRAMP's generic
+cleanup of all connections has run."
+  ;; Collect vecs before clearing connections hash so we can close
+  ;; their ControlMaster sockets afterward.
+  (let ((vecs nil))
+    (maphash (lambda (_key conn)
+               (when-let* ((proc (plist-get conn :process))
+                           (v (process-get proc :tramp-rpc-vec)))
+                 (push v vecs)))
+             tramp-rpc--connections)
+    ;; Clean up all async and PTY processes (no vec = all connections).
+    (tramp-rpc--cleanup-async-processes)
+    (tramp-rpc--cleanup-pty-processes)
+    ;; Clean up all filesystem watches.
+    (clrhash tramp-rpc--watched-directories)
+    ;; Kill any remaining RPC server processes and clear connections hash.
+    (maphash (lambda (_key conn)
+               (let ((process (plist-get conn :process)))
+                 (when (process-live-p process)
+                   (delete-process process))))
+             tramp-rpc--connections)
+    (clrhash tramp-rpc--connections)
+    ;; Close ControlMaster sockets and kill auth processes/buffers.
+    (dolist (vec vecs)
+      (tramp-rpc--cleanup-controlmaster vec))
+    ;; Also kill any orphaned auth buffers not associated with a
+    ;; tracked connection (e.g. from a failed connection attempt).
+    (dolist (buf (buffer-list))
+      (when (string-match-p "\\` \\*tramp-rpc-auth " (buffer-name buf))
+        (when-let* ((proc (get-buffer-process buf)))
+          (when (process-live-p proc)
+            (delete-process proc)))
+        (kill-buffer buf))))
+  ;; Clear all RPC-specific caches.
+  (clrhash tramp-rpc--pending-responses)
+  (clrhash tramp-rpc--async-callbacks)
+  (clrhash tramp-rpc--executable-cache)
+  (tramp-rpc--clear-direnv-cache)
+  (tramp-rpc-clear-file-exists-cache)
+  (tramp-rpc-clear-file-truename-cache)
+  ;; Remove all remote file names from recentf-list.
+  (tramp-rpc--recentf-cleanup-all))
+
+;; Register cleanup hooks.
+(add-hook 'tramp-cleanup-connection-hook #'tramp-rpc-cleanup-connection)
+(add-hook 'tramp-cleanup-all-connections-hook #'tramp-rpc-cleanup-all-connections)
+
+;; ============================================================================
 ;; Unload support
 ;; ============================================================================
 
 (defun tramp-rpc-unload-function ()
   "Unload function for tramp-rpc.
-Removes advice.  Deletes `tramp-rpc-method' from `tramp-methods', and
-`tramp-rpc-file-name-p' from `tramp-foreign-file-name-handler-alist'."
+Removes advice and cleanup hooks.  Deletes `tramp-rpc-method' from
+`tramp-methods', and `tramp-rpc-file-name-p' from
+`tramp-foreign-file-name-handler-alist'."
   ;; Remove advice.
   (tramp-rpc--multi-hop-advice-remove)
+  ;; Remove cleanup hooks.
+  (remove-hook 'tramp-cleanup-connection-hook #'tramp-rpc-cleanup-connection)
+  (remove-hook 'tramp-cleanup-all-connections-hook #'tramp-rpc-cleanup-all-connections)
   ;; Clean up `tramp-methods' and `tramp-foreign-file-name-handler-alist'.
   (setq tramp-methods (delete (assoc tramp-rpc-method tramp-methods) tramp-methods))
   (setq tramp-foreign-file-name-handler-alist

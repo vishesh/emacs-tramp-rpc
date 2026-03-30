@@ -987,6 +987,29 @@ and returns a valid path."
       (process-file "ls" nil t nil "-la")
       (should (> (buffer-size) 0)))))
 
+(ert-deftest tramp-rpc-test10-process-file-signal-exit ()
+  "Test `process-file' returns 128+signal for signal-killed processes.
+This matches the upstream `tramp-test28-process-file' test."
+  :tags '(:process)
+  (skip-unless (tramp-rpc-test-enabled))
+
+  (let ((default-directory (tramp-rpc-test--remote-directory)))
+    ;; Normal exit code
+    (should (= 42 (process-file "/bin/sh" nil nil nil "-c" "exit 42")))
+
+    ;; Return exit code in case the process is interrupted.
+    ;; Signal 2 (SIGINT) -> exit code 130
+    (let (process-file-return-signal-string)
+      (should (= (+ 128 2)
+                 (process-file "/bin/sh" nil nil nil "-c" "kill -2 $$"))))
+
+    ;; Return string in case the process is interrupted and
+    ;; process-file-return-signal-string is set.
+    (when (boundp 'process-file-return-signal-string)
+      (let ((process-file-return-signal-string t))
+        (should (stringp
+                 (process-file "/bin/sh" nil nil nil "-c" "kill -2 $$")))))))
+
 (ert-deftest tramp-rpc-test10-process-file-with-stdin ()
   "Test `process-file' with stdin input."
   :tags '(:process)
@@ -1041,7 +1064,22 @@ and returns a valid path."
     (let ((expanded (expand-file-name "a/../b" dir)))
       (should (string-match-p "/b" expanded))
       (should-not (string-match-p "/a/" expanded))
-      (should (tramp-tramp-file-p expanded)))))
+      (should (tramp-tramp-file-p expanded)))
+
+    ;; Empty localname should expand to home directory, not root.
+    ;; This tests the fix for the inconsistency where "/rpc:host:" would
+    ;; resolve to "/" instead of "~" (GitHub issue #55).
+    (let* ((user-part (if tramp-rpc-test-user
+                          (concat tramp-rpc-test-user "@")
+                        ""))
+           (bare-remote (format "/rpc:%s%s:" user-part tramp-rpc-test-host))
+           (expanded (expand-file-name bare-remote)))
+      (should (tramp-tramp-file-p expanded))
+      ;; The expanded path should NOT be root "/"
+      (should-not (equal (tramp-file-local-name expanded) "/"))
+      ;; It should be the home directory (same as expanding "~")
+      (let ((home-expanded (expand-file-name (concat bare-remote "~"))))
+        (should (equal expanded home-expanded))))))
 
 ;;; ============================================================================
 ;;; Test 12: File Name Completion
@@ -1060,6 +1098,19 @@ and returns a valid path."
       (should (member "file-aaa.txt" completions))
       (should (member "file-aab.txt" completions))
       (should-not (member "other.txt" completions)))))
+
+(ert-deftest tramp-rpc-test12b-file-name-completion-symlink-directory ()
+  "Ensure completion marks symlinks to directories with trailing slash."
+  (skip-unless (tramp-rpc-test-enabled))
+
+  (tramp-rpc-test--with-temp-dir dir
+    (let ((real-dir (concat dir "/real-dir"))
+          (link-dir (concat dir "/link-dir")))
+      (make-directory real-dir t)
+      (make-symbolic-link "real-dir" link-dir)
+      (let ((completions (file-name-all-completions "" dir)))
+        (should (member "real-dir/" completions))
+        (should (member "link-dir/" completions))))))
 
 ;;; ============================================================================
 ;;; Test 13: File System Info

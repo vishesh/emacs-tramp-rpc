@@ -24,6 +24,7 @@
 ;; - process-command / process-tty-name (return stored metadata)
 ;; - vc-call-backend (ensure default-directory for remote VC files)
 ;; - eglot--cmd (bypass shell wrapping for RPC connections)
+;; - hack-dir-local-variables (enable dir-locals for RPC remotes)
 
 ;;; Code:
 
@@ -35,6 +36,9 @@
 (declare-function tramp-rpc--close-remote-stdin "tramp-rpc-process")
 (declare-function tramp-rpc--kill-remote-process "tramp-rpc-process")
 (declare-function tramp-rpc--cleanup-async-processes "tramp-rpc-process")
+
+;; Functions from tramp-cmds.el
+(declare-function tramp-file-name-with-sudo "tramp-cmds")
 
 ;; Functions from tramp-rpc.el
 (declare-function tramp-rpc--debug "tramp-rpc")
@@ -272,6 +276,42 @@ process-file calls are routed through the TRAMP handler."
       (apply orig-fun backend function-name args))))
 
 ;; ============================================================================
+;; Privilege elevation integration
+;; ============================================================================
+
+;; `tramp-file-name-with-sudo' assumes the current TRAMP method can participate
+;; directly in the elevated multi-hop path.  That does not hold for `rpc:'.
+;; Rewrite RPC-backed paths to elevate through an SSH hop instead.
+
+(defun tramp-rpc--file-name-with-sudo-via-ssh (filename)
+  "Build an elevated TRAMP file name for RPC-backed FILENAME via SSH."
+  (with-parsed-tramp-file-name (expand-file-name filename) nil
+    (let* ((sudo-method
+            (or (and (boundp 'tramp-file-name-with-method)
+                     tramp-file-name-with-method)
+                "sudo"))
+           (ssh-hop
+            (tramp-make-tramp-hop-name
+             (make-tramp-file-name :method "ssh" :user user :host host))))
+      (let ((tramp-show-ad-hoc-proxies t))
+        (tramp-make-tramp-file-name
+         (make-tramp-file-name
+          :method (tramp-find-method sudo-method nil host)
+          :user (tramp-find-user sudo-method nil host)
+          :host (tramp-find-host sudo-method nil host)
+          :localname localname
+          :hop ssh-hop))))))
+
+(defun tramp-rpc--file-name-with-sudo-advice (orig-fun filename)
+  "Route RPC-backed sudo elevation through SSH for FILENAME."
+  (let ((filename (expand-file-name filename)))
+    (if (and (tramp-tramp-file-p filename)
+             (with-parsed-tramp-file-name filename nil
+               (string= method "rpc")))
+        (tramp-rpc--file-name-with-sudo-via-ssh filename)
+      (funcall orig-fun filename))))
+
+;; ============================================================================
 ;; Eglot integration
 ;; ============================================================================
 
@@ -290,6 +330,40 @@ and handles binary data correctly."
   (if (tramp-rpc-file-name-p default-directory)
       contact
     (funcall orig-fun contact)))
+
+;; ============================================================================
+;; Magit: force pipe mode for stdin piping
+;; ============================================================================
+
+;; When `magit-tramp-pipe-stty-settings' is `pty', magit forces PTY mode for
+;; all remote processes, including `git apply' which reads a patch from stdin.
+;; On a PTY, `process-send-eof' sends Ctrl-D instead of closing the pipe.
+;; Ctrl-D only signals EOF when the line buffer is empty; if the patch data
+;; doesn't end at a line boundary the first Ctrl-D just flushes the buffer
+;; and git waits for more input — hanging Emacs.
+;;
+;; The `pty' workaround exists for tramp-sh (#4720, #5220) where pipe stty
+;; settings broke hunk staging.  tramp-rpc doesn't need it: stdin data goes
+;; via RPC (pipe processes) or direct SSH pipes, both of which handle EOF
+;; correctly.  This advice forces pipe mode only for tramp-rpc connections
+;; when input will be piped, leaving other TRAMP methods untouched.
+
+;; Declared special so the dynamic let-binding in the advice below
+;; is not flagged as an unused lexical variable by the byte-compiler.
+(defvar magit-tramp-pipe-stty-settings)
+
+(defun tramp-rpc--magit-start-process-advice (orig-fun program &optional input &rest args)
+  "Force pipe mode for tramp-rpc when INPUT will be piped to the process.
+PTY mode breaks stdin piping because `process-send-eof' sends Ctrl-D
+which does not close the pipe — git waits for more input forever."
+  (if (and input
+           (file-remote-p default-directory)
+           (tramp-rpc-file-name-p default-directory))
+      ;; Let-bind magit-tramp-pipe-stty-settings to "" so that
+      ;; magit-start-process sets process-connection-type to nil (pipe).
+      (let ((magit-tramp-pipe-stty-settings ""))
+        (apply orig-fun program input args))
+    (apply orig-fun program input args)))
 
 ;; ============================================================================
 ;; vc-dir stale-process guard
@@ -320,6 +394,29 @@ exited (remote side finished), delete it so the refresh can proceed."
   (funcall orig-fun))
 
 ;; ============================================================================
+;; Dir-locals advice
+;; ============================================================================
+
+;; Emacs's `enable-remote-dir-locals' defaults to nil because looking
+;; for .dir-locals.el on remote hosts can be slow for traditional TRAMP
+;; methods that pipe shell commands over SSH.  TRAMP-RPC uses an
+;; efficient binary protocol with caching, so this concern does not
+;; apply.  Rather than setting the variable globally (which would affect
+;; all TRAMP methods), we advise `hack-dir-local-variables' to enable
+;; it only for buffers visiting files via the RPC method.
+
+(defun tramp-rpc--hack-dir-local-variables-advice (orig-fun)
+  "Enable dir-locals for buffers visiting TRAMP-RPC remote files.
+Let-binds `enable-remote-dir-locals' to t when the current buffer
+is visiting a file (or has `default-directory') on an RPC remote,
+so that .dir-locals.el files are detected and loaded normally."
+  (let ((enable-remote-dir-locals
+         (or enable-remote-dir-locals
+             (when-let* ((file (or (buffer-file-name) default-directory)))
+               (tramp-rpc-file-name-p file)))))
+    (funcall orig-fun)))
+
+;; ============================================================================
 ;; Install and uninstall advice
 ;; ============================================================================
 
@@ -334,10 +431,18 @@ exited (remote side finished), delete it so the refresh can proceed."
   (advice-add 'process-command :around #'tramp-rpc--process-command-advice)
   (advice-add 'process-tty-name :around #'tramp-rpc--process-tty-name-advice)
   (advice-add 'vc-call-backend :around #'tramp-rpc--vc-call-backend-advice)
+  (with-eval-after-load 'tramp-cmds
+    (when (fboundp 'tramp-file-name-with-sudo)
+      (advice-add 'tramp-file-name-with-sudo :around #'tramp-rpc--file-name-with-sudo-advice)))
   (with-eval-after-load 'eglot
     (advice-add 'eglot--cmd :around #'tramp-rpc--eglot-cmd-advice))
   (with-eval-after-load 'vc-dir
-    (advice-add 'vc-dir-refresh :around #'tramp-rpc--vc-dir-refresh-advice)))
+    (advice-add 'vc-dir-refresh :around #'tramp-rpc--vc-dir-refresh-advice))
+  (with-eval-after-load 'magit-process
+    (advice-add 'magit-start-process :around
+                #'tramp-rpc--magit-start-process-advice))
+  (advice-add 'hack-dir-local-variables :around
+              #'tramp-rpc--hack-dir-local-variables-advice))
 
 (defun tramp-rpc-advice-remove ()
   "Remove all process advice installed by tramp-rpc."
@@ -350,8 +455,12 @@ exited (remote side finished), delete it so the refresh can proceed."
   (advice-remove 'process-command #'tramp-rpc--process-command-advice)
   (advice-remove 'process-tty-name #'tramp-rpc--process-tty-name-advice)
   (advice-remove 'vc-call-backend #'tramp-rpc--vc-call-backend-advice)
+  (when (fboundp 'tramp-file-name-with-sudo)
+    (advice-remove 'tramp-file-name-with-sudo #'tramp-rpc--file-name-with-sudo-advice))
   (advice-remove 'eglot--cmd #'tramp-rpc--eglot-cmd-advice)
-  (advice-remove 'vc-dir-refresh #'tramp-rpc--vc-dir-refresh-advice))
+  (advice-remove 'vc-dir-refresh #'tramp-rpc--vc-dir-refresh-advice)
+  (advice-remove 'magit-start-process #'tramp-rpc--magit-start-process-advice)
+  (advice-remove 'hack-dir-local-variables #'tramp-rpc--hack-dir-local-variables-advice))
 
 (defcustom tramp-rpc-install-advice-on-load t
   "Whether to install process advice when tramp-rpc-advice is loaded.

@@ -98,12 +98,15 @@
   "Test MessagePack-RPC success response decoding."
   (skip-unless tramp-rpc-mock-test--msgpack-available)
   (let* ((response-data '((version . "2.0") (id . 1) (result . ((exists . t)))))
-         (response-bytes (msgpack-encode response-data))
-         (response (tramp-rpc-protocol-decode-response response-bytes)))
-    (should (plist-get response :id))
-    (should (equal (plist-get response :id) 1))
-    (should (plist-get response :result))
-    (should-not (tramp-rpc-protocol-error-p response))))
+         (response-bytes (msgpack-encode response-data)))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert response-bytes)
+      (let ((response (tramp-rpc-protocol-decode-response (current-buffer) (point-min))))
+        (should (plist-get response :id))
+        (should (equal (plist-get response :id) 1))
+        (should (plist-get response :result))
+        (should-not (tramp-rpc-protocol-error-p response))))))
 
 (ert-deftest tramp-rpc-mock-test-protocol-decode-error ()
   "Test MessagePack-RPC error response decoding."
@@ -111,11 +114,14 @@
   (let* ((response-data '((version . "2.0")
                           (id . 1)
                           (error . ((code . -32001) (message . "File not found")))))
-         (response-bytes (msgpack-encode response-data))
-         (response (tramp-rpc-protocol-decode-response response-bytes)))
-    (should (tramp-rpc-protocol-error-p response))
-    (should (= (tramp-rpc-protocol-error-code response) -32001))
-    (should (equal (tramp-rpc-protocol-error-message response) "File not found"))))
+         (response-bytes (msgpack-encode response-data)))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert response-bytes)
+      (let ((response (tramp-rpc-protocol-decode-response (current-buffer) (point-min))))
+        (should (tramp-rpc-protocol-error-p response))
+        (should (= (tramp-rpc-protocol-error-code response) -32001))
+        (should (equal (tramp-rpc-protocol-error-message response) "File not found"))))))
 
 (ert-deftest tramp-rpc-mock-test-protocol-batch-encode ()
   "Test MessagePack-RPC batch request encoding."
@@ -163,16 +169,22 @@
          (framed (tramp-rpc-protocol--length-prefix payload)))
     ;; Length should be encoded in first 4 bytes
     (should (= (length framed) (+ 4 (length payload))))
-    (should (= (tramp-rpc-protocol-read-length framed) (length payload)))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert framed)
+      (set-marker (mark-marker) (point-min))
+      (should (= (tramp-rpc-protocol-read-length (current-buffer)) (length payload))))
     ;; Try reading a complete message
     (let* ((response '((version . "2.0") (id . 42) (result . t)))
            (response-payload (msgpack-encode response))
-           (response-framed (tramp-rpc-protocol--length-prefix response-payload))
-           (read-result (tramp-rpc-protocol-try-read-message response-framed)))
-      (should read-result)
-      (should (consp read-result))
-      (should (= (plist-get (car read-result) :id) 42))
-      (should (equal (cdr read-result) "")))))
+           (response-framed (tramp-rpc-protocol--length-prefix response-payload)))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert response-framed)
+        (set-marker (mark-marker) (point-min))
+        (let ((read-result (tramp-rpc-protocol-try-read-message (current-buffer))))
+          (should read-result)
+          (should (= (plist-get read-result :id) 42)))))))
 
 (ert-deftest tramp-rpc-mock-test-protocol-incomplete-message ()
   "Test handling of incomplete messages."
@@ -180,9 +192,18 @@
   (let* ((response '((version . "2.0") (id . 1) (result . t)))
          (payload (msgpack-encode response))
          (framed (tramp-rpc-protocol--length-prefix payload)))
-    ;; Truncate the message
-    (should-not (tramp-rpc-protocol-try-read-message (substring framed 0 3)))
-    (should-not (tramp-rpc-protocol-try-read-message (substring framed 0 5)))))
+    ;; Truncate the message - too short for length header
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert (substring framed 0 3))
+      (set-marker (mark-marker) (point-min))
+      (should-not (tramp-rpc-protocol-try-read-message (current-buffer))))
+    ;; Truncate the message - has length header but incomplete payload
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert (substring framed 0 5))
+      (set-marker (mark-marker) (point-min))
+      (should-not (tramp-rpc-protocol-try-read-message (current-buffer))))))
 
 ;;; ============================================================================
 ;;; MessagePack-RPC ID Generation Tests
@@ -286,15 +307,27 @@
       (error "No RPC server found. Build with 'cargo build --release'"))
     (setq tramp-rpc-mock-test-temp-dir (make-temp-file "tramp-rpc-test" t))
     (setq tramp-rpc-mock-test-server-buffer (generate-new-buffer "*tramp-rpc-test-server*"))
-    ;; Set buffer to unibyte for binary protocol
+    ;; Set buffer to unibyte for binary protocol and init mark for framing
     (with-current-buffer tramp-rpc-mock-test-server-buffer
-      (set-buffer-multibyte nil))
+      (set-buffer-multibyte nil)
+      (set-marker (mark-marker) (point-min)))
     (setq tramp-rpc-mock-test-server-process
           (let ((process-connection-type nil))  ; Use pipes
             (start-process "test-server" tramp-rpc-mock-test-server-buffer server)))
     (set-process-query-on-exit-flag tramp-rpc-mock-test-server-process nil)
     ;; Use binary coding for MessagePack protocol
     (set-process-coding-system tramp-rpc-mock-test-server-process 'binary 'binary)
+    ;; Use an explicit filter to append output with regular `insert'.
+    ;; The default process filter uses `insert-before-markers' which
+    ;; moves ALL markers (including mark-marker) past the inserted text,
+    ;; breaking the mark-based framing used by the protocol functions.
+    (set-process-filter
+     tramp-rpc-mock-test-server-process
+     (lambda (process output)
+       (when (buffer-live-p (process-buffer process))
+         (with-current-buffer (process-buffer process)
+           (goto-char (point-max))
+           (insert output)))))
     ;; Wait for server to be ready
     (sleep-for 0.1)
     tramp-rpc-mock-test-server-process))
@@ -331,13 +364,12 @@ Returns the result or signals an error."
         (while (and (not response) (> timeout 0))
           (accept-process-output tramp-rpc-mock-test-server-process 0.1)
           ;; Try to read a complete message
-          (let ((result (tramp-rpc-protocol-try-read-message
-                         (buffer-substring (point-min) (point-max)))))
+          (let ((result (tramp-rpc-protocol-try-read-message (current-buffer))))
             (when result
-              (setq response (car result))
-              ;; Replace buffer contents with remaining data
-              (erase-buffer)
-              (insert (cdr result))))
+              (setq response result)
+              ;; Remove consumed data
+              (delete-region (point-min) (mark-marker))
+              (set-marker (mark-marker) (point-min))))
           (cl-decf timeout 0.1))
         (unless response
           (error "Timeout waiting for RPC response"))
@@ -361,7 +393,13 @@ Returns the result or signals an error."
           ;; Check expected fields
           (should (assoc 'uid result))
           (should (assoc 'gid result))
-          (should (assoc 'home result))))
+          (should (assoc 'home result))
+          ;; shell field should be present and be a string
+          (should (assoc 'shell result))
+          (let ((shell (alist-get 'shell result)))
+            (when shell
+              (should (stringp shell))
+              (should (string-prefix-p "/" shell))))))
     (tramp-rpc-mock-test--stop-server)))
 
 (ert-deftest tramp-rpc-mock-test-server-file-operations ()
@@ -482,6 +520,48 @@ Returns the result or signals an error."
             (should (string-match-p "hello world" stdout)))))
     (tramp-rpc-mock-test--stop-server)))
 
+(ert-deftest tramp-rpc-mock-test-server-process-signal-exit ()
+  "Test process.run returns 128+signal for signal-killed processes.
+This matches the behavior expected by `tramp-test28-process-file'."
+  :tags '(:server :process)
+  (skip-unless tramp-rpc-mock-test--msgpack-available)
+  (skip-unless (tramp-rpc-mock-test--find-server))
+  (unwind-protect
+      (progn
+        (tramp-rpc-mock-test--start-server)
+        ;; Normal exit code
+        (let ((result (tramp-rpc-mock-test--rpc-call
+                       "process.run" `((cmd . "/bin/sh")
+                                       (args . ["-c" "exit 42"])
+                                       (cwd . "/tmp")))))
+          (should result)
+          (should (= (alist-get 'exit_code result) 42)))
+
+        ;; SIGINT (signal 2) -> exit code 130
+        (let ((result (tramp-rpc-mock-test--rpc-call
+                       "process.run" `((cmd . "/bin/sh")
+                                       (args . ["-c" "kill -2 $$"])
+                                       (cwd . "/tmp")))))
+          (should result)
+          (should (= (alist-get 'exit_code result) (+ 128 2))))
+
+        ;; SIGKILL (signal 9) -> exit code 137
+        (let ((result (tramp-rpc-mock-test--rpc-call
+                       "process.run" `((cmd . "/bin/sh")
+                                       (args . ["-c" "kill -9 $$"])
+                                       (cwd . "/tmp")))))
+          (should result)
+          (should (= (alist-get 'exit_code result) (+ 128 9))))
+
+        ;; SIGTERM (signal 15) -> exit code 143
+        (let ((result (tramp-rpc-mock-test--rpc-call
+                       "process.run" `((cmd . "/bin/sh")
+                                       (args . ["-c" "kill -15 $$"])
+                                       (cwd . "/tmp")))))
+          (should result)
+          (should (= (alist-get 'exit_code result) (+ 128 15)))))
+    (tramp-rpc-mock-test--stop-server)))
+
 ;;; ============================================================================
 ;;; Multi-Hop Tests (No server or SSH required)
 ;;; ============================================================================
@@ -497,6 +577,11 @@ Returns the result or signals an error."
      (message "Could not load tramp-rpc: %s" err)
      nil))
   "Non-nil if tramp-rpc.el loaded successfully.")
+
+(defun tramp-rpc-mock-test--sudo-helper-available-p ()
+  "Return non-nil when the sudo path helpers needed by this test are available."
+  (and (require 'tramp-cmds nil t)
+       (fboundp 'tramp-file-name-with-sudo)))
 
 (ert-deftest tramp-rpc-mock-test-multi-hop-advice ()
   "Test that tramp-multi-hop-p returns t for the rpc method."
@@ -694,6 +779,234 @@ Returns the result or signals an error."
       (should hop)
       (should (string-match-p "ssh:" hop))
       (should-not (string-match-p "rpc:" hop)))))
+
+(ert-deftest tramp-rpc-mock-test-zz-file-name-with-sudo-rpc-via-ssh ()
+  "Test that RPC sudo elevation is rewritten through an SSH hop."
+  :tags '(:multi-hop)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (skip-unless (tramp-rpc-mock-test--sudo-helper-available-p))
+  (let* ((tramp-file-name-with-method "sudo")
+         (filename (tramp-file-name-with-sudo "/rpc:user@target:/etc/hosts"))
+         (vec (tramp-dissect-file-name filename))
+         (hop (tramp-file-name-hop vec)))
+    (should (tramp-tramp-file-p filename))
+    (should (equal (tramp-file-name-localname vec) "/etc/hosts"))
+    (should hop)
+    (should (string-match-p (rx bos "ssh:") hop))
+    (should-not (string-match-p "rpc:" hop))
+    (should-not (string-match-p (rx bos "/rpc:") filename))))
+
+(ert-deftest tramp-rpc-mock-test-zz-file-name-with-sudo-non-rpc-passthrough ()
+  "Test that non-RPC sudo elevation still calls the original function."
+  :tags '(:multi-hop)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (skip-unless (tramp-rpc-mock-test--sudo-helper-available-p))
+  (let ((called-with nil)
+        (filename "/ssh:user@target:/etc/hosts"))
+    (should
+     (eq (tramp-rpc--file-name-with-sudo-advice
+          (lambda (arg)
+            (setq called-with arg)
+            'passthrough)
+          filename)
+         'passthrough))
+    (should (equal called-with (expand-file-name filename)))))
+
+;;; ============================================================================
+;;; Dir-locals advice tests (No server or SSH required)
+;;; ============================================================================
+
+(ert-deftest tramp-rpc-mock-test-dir-locals-enabled-for-rpc-buffer-file ()
+  "Test that dir-locals advice enables remote dir-locals for RPC file buffers."
+  :tags '(:dir-locals)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((enable-remote-dir-locals nil)
+        (observed nil))
+    ;; Simulate a buffer visiting an RPC remote file.
+    (with-temp-buffer
+      (setq buffer-file-name "/rpc:host:/home/user/project/foo.el")
+      (tramp-rpc--hack-dir-local-variables-advice
+       (lambda () (setq observed enable-remote-dir-locals)))
+      (should (eq observed t)))))
+
+(ert-deftest tramp-rpc-mock-test-dir-locals-enabled-for-rpc-default-directory ()
+  "Test that dir-locals advice enables remote dir-locals via default-directory."
+  :tags '(:dir-locals)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((enable-remote-dir-locals nil)
+        (observed nil))
+    ;; Simulate a buffer with an RPC remote default-directory (e.g. dired).
+    (with-temp-buffer
+      (setq default-directory "/rpc:host:/home/user/project/")
+      (tramp-rpc--hack-dir-local-variables-advice
+       (lambda () (setq observed enable-remote-dir-locals)))
+      (should (eq observed t)))))
+
+(ert-deftest tramp-rpc-mock-test-dir-locals-not-enabled-for-ssh ()
+  "Test that dir-locals advice does NOT enable remote dir-locals for SSH files."
+  :tags '(:dir-locals)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((enable-remote-dir-locals nil)
+        (observed nil))
+    (with-temp-buffer
+      (setq buffer-file-name "/ssh:host:/home/user/project/foo.el")
+      (tramp-rpc--hack-dir-local-variables-advice
+       (lambda () (setq observed enable-remote-dir-locals)))
+      (should-not observed))))
+
+(ert-deftest tramp-rpc-mock-test-dir-locals-not-enabled-for-local ()
+  "Test that dir-locals advice does NOT enable remote dir-locals for local files."
+  :tags '(:dir-locals)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((enable-remote-dir-locals nil)
+        (observed nil))
+    (with-temp-buffer
+      (setq buffer-file-name "/home/user/project/foo.el")
+      (tramp-rpc--hack-dir-local-variables-advice
+       (lambda () (setq observed enable-remote-dir-locals)))
+      (should-not observed))))
+
+(ert-deftest tramp-rpc-mock-test-dir-locals-preserves-existing-setting ()
+  "Test that advice preserves `enable-remote-dir-locals' when already t."
+  :tags '(:dir-locals)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((enable-remote-dir-locals t)
+        (observed nil))
+    ;; Even for a non-RPC file, the existing t value should be preserved.
+    (with-temp-buffer
+      (setq buffer-file-name "/ssh:host:/etc/hosts")
+      (tramp-rpc--hack-dir-local-variables-advice
+       (lambda () (setq observed enable-remote-dir-locals)))
+      (should (eq observed t)))))
+
+(ert-deftest tramp-rpc-mock-test-dir-locals-calls-orig-function ()
+  "Test that the advice always calls the original function."
+  :tags '(:dir-locals)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((orig-called nil))
+    ;; RPC file
+    (with-temp-buffer
+      (setq buffer-file-name "/rpc:host:/foo")
+      (tramp-rpc--hack-dir-local-variables-advice
+       (lambda () (setq orig-called t)))
+      (should orig-called))
+    ;; Non-RPC file
+    (setq orig-called nil)
+    (with-temp-buffer
+      (setq buffer-file-name "/home/user/foo")
+      (tramp-rpc--hack-dir-local-variables-advice
+       (lambda () (setq orig-called t)))
+      (should orig-called))))
+
+(ert-deftest tramp-rpc-mock-test-dir-locals-advice-installed ()
+  "Test that the dir-locals advice is installed and removed correctly."
+  :tags '(:dir-locals)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  ;; After loading tramp-rpc-advice, the advice should be active.
+  (should (advice-member-p #'tramp-rpc--hack-dir-local-variables-advice
+                           'hack-dir-local-variables))
+  ;; After removing, it should be gone.
+  (unwind-protect
+      (progn
+        (tramp-rpc-advice-remove)
+        (should-not (advice-member-p #'tramp-rpc--hack-dir-local-variables-advice
+                                     'hack-dir-local-variables)))
+    ;; Restore advice for remaining tests.
+    (tramp-rpc-advice-install)))
+
+;;; ============================================================================
+;;; Non-essential / recentf Tests (No server or SSH required)
+;;; ============================================================================
+
+(ert-deftest tramp-rpc-mock-test-ensure-connection-throws-non-essential ()
+  "Test that `tramp-rpc--ensure-connection' throws when non-essential is t.
+With no live connection and `non-essential' bound to t,
+`tramp-connectable-p' returns nil and the function must throw
+`non-essential' rather than attempting a 60s SSH handshake."
+  :tags '(:non-essential)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let* ((vec (make-tramp-file-name :method "rpc" :host "unreachable-test-host"
+                                    :localname "/tmp"))
+         (non-essential t)
+         (result (catch 'non-essential
+                   (tramp-rpc--ensure-connection vec)
+                   'did-not-throw)))
+    (should (eq result 'non-essential))))
+
+(ert-deftest tramp-rpc-mock-test-ensure-connection-allows-when-essential ()
+  "Test that `tramp-rpc--ensure-connection' does NOT throw when non-essential is nil.
+It should attempt to connect (and fail), not silently bail."
+  :tags '(:non-essential)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let* ((vec (make-tramp-file-name :method "rpc" :host "unreachable-test-host"
+                                    :localname "/tmp"))
+         (non-essential nil))
+    ;; With non-essential nil, it should try to connect and signal an error
+    ;; (not throw 'non-essential)
+    (should-error
+     (tramp-rpc--ensure-connection vec)
+     :type 'remote-file-error)))
+
+(ert-deftest tramp-rpc-mock-test-handler-catches-non-essential ()
+  "Test that `tramp-rpc-file-name-handler' falls back for non-essential ops.
+When `non-essential' is t and no connection exists, file-exists-p on
+a remote path should return nil (local fallback) instead of signaling."
+  :tags '(:non-essential)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((non-essential t))
+    ;; file-exists-p should return nil (local handler), not signal an error
+    (should-not (file-exists-p "/rpc:unreachable-test-host:/no/such/path"))))
+
+(ert-deftest tramp-rpc-mock-test-handler-file-remote-p-non-essential ()
+  "Test that `file-remote-p' never triggers a connection attempt.
+The handler should bind non-essential to t for file-remote-p,
+so it works even when non-essential was nil."
+  :tags '(:non-essential)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (let ((non-essential nil))
+    ;; file-remote-p should return the remote part without connecting
+    (should (file-remote-p "/rpc:somehost:/path"))))
+
+(ert-deftest tramp-rpc-mock-test-recentf-cleanup ()
+  "Test that `tramp-rpc--recentf-cleanup' removes matching entries."
+  :tags '(:non-essential :recentf)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  ;; Ensure recentf-list is a special variable so let-binding works
+  ;; across the setq in tramp-rpc--recentf-cleanup.
+  (require 'recentf)
+  (let* ((vec (make-tramp-file-name :method "rpc" :host "myhost"
+                                    :localname "/dummy"))
+         (recentf-list (list "/rpc:myhost:/foo/bar"
+                             "/rpc:myhost:/baz"
+                             "/rpc:otherhost:/keep"
+                             "/home/user/local-file")))
+    (tramp-rpc--recentf-cleanup vec)
+    ;; Only myhost entries should be removed
+    (should (equal recentf-list
+                   '("/rpc:otherhost:/keep"
+                     "/home/user/local-file")))))
+
+(ert-deftest tramp-rpc-mock-test-recentf-cleanup-all ()
+  "Test that `tramp-rpc--recentf-cleanup-all' removes all remote entries.
+Uses an existing local path so `recentf-cleanup' does not also
+discard it for being unreadable."
+  :tags '(:non-essential :recentf)
+  (skip-unless tramp-rpc-mock-test--tramp-rpc-loaded)
+  (require 'recentf)
+  ;; Use a path that actually exists so recentf-cleanup keeps it.
+  ;; recentf-cleanup removes entries that match recentf-exclude OR
+  ;; that fail the readability check.
+  (let* ((local-file (expand-file-name "test/tramp-rpc-mock-tests.el"
+                                       tramp-rpc-mock-test--project-root))
+         (recentf-list (list "/rpc:host1:/foo"
+                             "/ssh:host2:/bar"
+                             local-file
+                             "/rpc:host3:/baz")))
+    (tramp-rpc--recentf-cleanup-all)
+    ;; All remote entries should be removed, existing local file kept.
+    ;; recentf-cleanup abbreviates paths (~ for home), so compare
+    ;; with abbreviate-file-name.
+    (should (equal recentf-list (list (abbreviate-file-name local-file))))))
 
 ;;; ============================================================================
 ;;; Test Runner
